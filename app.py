@@ -436,6 +436,27 @@ def run_screen(base, s):
     return u
 
 
+def conviction_scores(base, s):
+    """Robustness check: re-run the screen under nearby settings and record how often
+    each firm keeps its signal. SELL: 4 percentile cutoffs x 3 Altman cutoffs = 12 runs.
+    BUY: 3 F-Score minimums x 3 value lenses = 9 runs. Everything else stays as chosen."""
+    sell_hits, buy_hits = {}, {}
+    sell_runs = [(p, z) for p in (80, 85, 90, 95) for z in (1.5, ALTMAN_DISTRESS, 2.2)]
+    for p, z in sell_runs:
+        alt = dict(s, sta_pct=p, snoa_pct=p, pman_pct=p, z_cutoff=z)
+        for t in run_screen(base, alt).query("SELL")["ticker"]:
+            sell_hits[t] = sell_hits.get(t, 0) + 1
+    buy_runs = [(f, v) for f in (s["min_f"] - 1, s["min_f"], s["min_f"] + 1)
+                for v in ("Enterprise_Yield", "FCF_Yield", "BM")]
+    for f, v in buy_runs:
+        alt = dict(s, min_f=min(max(f, 0), 9), value_measure=v)
+        for t in run_screen(base, alt).query("BUY")["ticker"]:
+            buy_hits[t] = buy_hits.get(t, 0) + 1
+    return (pd.Series(sell_hits, dtype=float) / len(sell_runs),
+            pd.Series(buy_hits, dtype=float) / len(buy_runs),
+            len(sell_runs), len(buy_runs))
+
+
 # ======================================================================================
 # 4. Page
 # ======================================================================================
@@ -511,6 +532,13 @@ u = run_screen(base, settings)
 sell = u[u["SELL"]].sort_values(["red_flags", "risk_intensity"], ascending=[False, False])
 buy = u[u["BUY"]].sort_values("BUY_rank")
 
+with st.spinner("Stress-testing every signal under nearby settings..."):
+    sell_conv, buy_conv, n_sell_runs, n_buy_runs = conviction_scores(base, settings)
+u["SELL_conviction"] = u["ticker"].map(sell_conv).fillna(0.0) * 100
+u["BUY_conviction"] = u["ticker"].map(buy_conv).fillna(0.0) * 100
+sell = u[u["SELL"]].sort_values(["SELL_conviction", "red_flags", "risk_intensity"], ascending=False)
+buy = u[u["BUY"]].sort_values("BUY_rank")
+
 m1, m2, m3, m4, m5 = st.columns(5)
 m1.metric("Companies screened", f"{len(u):,}")
 m2.metric("SELL candidates", len(sell))
@@ -518,9 +546,9 @@ m3.metric("BUY candidates", len(buy))
 m4.metric("Pass F-Score gate", int((u["F_Score"] >= min_f).sum()))
 m5.metric("Median Altman Z", f"{u['Altman_Z'].median():.2f}" if u["Altman_Z"].notna().any() else "n/a")
 
-tab_sell, tab_buy, tab_map, tab_dossier, tab_case, tab_method = st.tabs(
-    ["🔴 SELL: Integrity Alerts", "🟢 BUY: Quality at a Fair Price", "🗺️ Risk vs Value map",
-     "📁 Company dossier", "✍️ Investment case", "📐 Method & data"])
+tab_sell, tab_buy, tab_robust, tab_map, tab_dossier, tab_case, tab_method = st.tabs(
+    ["🔴 SELL: Integrity Alerts", "🟢 BUY: Quality at a Fair Price", "🧪 Robustness test",
+     "🗺️ Risk vs Value map", "📁 Company dossier", "✍️ Investment case", "📐 Method & data"])
 
 pct = lambda x: f"{x:.0f}"
 fmt3 = "%.3f"
@@ -534,13 +562,16 @@ with tab_sell:
     if sell.empty:
         st.info("No company meets the SELL rule with these settings. Lower the percentiles or require fewer flags.")
     else:
-        show = sell[["ticker", "company_name", "sector", "red_flags", "flags_evaluable",
+        show = sell[["ticker", "company_name", "sector", "SELL_conviction", "red_flags", "flags_evaluable",
                      "STA", "STA_pct", "SNOA", "SNOA_pct", "PMAN", "PMAN_pct", "Altman_Z",
                      "market_cap_b"]].copy()
         st.dataframe(
             show, hide_index=True, width="stretch",
             column_config={
                 "ticker": "Ticker", "company_name": "Company", "sector": "Sector",
+                "SELL_conviction": st.column_config.ProgressColumn(
+                    "Conviction", min_value=0, max_value=100, format="%.0f%%",
+                    help=f"Share of {n_sell_runs} nearby settings in which this firm is still a SELL"),
                 "red_flags": st.column_config.ProgressColumn("Red flags", min_value=0, max_value=4, format="%d"),
                 "flags_evaluable": st.column_config.NumberColumn("Flags testable", format="%d"),
                 "STA": st.column_config.NumberColumn("STA", format=fmt3),
@@ -568,12 +599,15 @@ with tab_buy:
         st.info("No company passes the BUY gate. Lower the minimum F-Score or allow firms with a red flag.")
     else:
         st.dataframe(
-            buy[["BUY_rank", "ticker", "company_name", "sector", "F_Score", "GPA", "GPA_rank",
+            buy[["BUY_rank", "ticker", "company_name", "sector", "BUY_conviction", "F_Score", "GPA", "GPA_rank",
                  value_measure, "Value_rank", "Combined_rank", "market_cap_b"]],
             hide_index=True, width="stretch",
             column_config={
                 "BUY_rank": st.column_config.NumberColumn("#", format="%d"),
                 "ticker": "Ticker", "company_name": "Company", "sector": "Sector",
+                "BUY_conviction": st.column_config.ProgressColumn(
+                    "Conviction", min_value=0, max_value=100, format="%.0f%%",
+                    help=f"Share of {n_buy_runs} nearby settings in which this firm is still a BUY"),
                 "F_Score": st.column_config.NumberColumn("F-Score", format="%d"),
                 "GPA": st.column_config.NumberColumn("GPA", format=fmt3),
                 "GPA_rank": st.column_config.NumberColumn("GPA rank", format="%d"),
@@ -589,6 +623,44 @@ with tab_buy:
                                color_discrete_map={"Passes gate": "#1f7a63", "Below gate": "#c9c3b8"},
                                title="F-Score distribution in the screened universe"),
                         width="stretch")
+
+with tab_robust:
+    st.subheader("Is each call real, or an artefact of one slider setting?")
+    st.caption(f"The whole screen is re-run {n_sell_runs} times for SELL (percentile cutoffs 80/85/90/95 × "
+               f"Altman cutoffs 1.5/1.81/2.2) and {n_buy_runs} times for BUY (F-Score minimum ±1 × all three "
+               "value lenses). Conviction = share of those runs in which the firm keeps its signal. "
+               "Every other setting stays as you chose it in the sidebar.")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("SELL names robust in every run", int((sell["SELL_conviction"] >= 99.9).sum()))
+    c2.metric("SELL names that are fragile (<50%)", int((sell["SELL_conviction"] < 50).sum()))
+    c3.metric("BUY names robust in every run", int((buy["BUY_conviction"] >= 99.9).sum()))
+    c4.metric("BUY names that are fragile (<50%)", int((buy["BUY_conviction"] < 50).sum()))
+    left, right = st.columns(2)
+    with left:
+        rs = sell.nlargest(15, "SELL_conviction")[["ticker", "SELL_conviction"]].iloc[::-1]
+        st.plotly_chart(px.bar(rs, x="SELL_conviction", y="ticker", orientation="h", height=460,
+                               range_x=[0, 100], color_discrete_sequence=["#c4522a"],
+                               labels={"SELL_conviction": "% of runs still SELL", "ticker": ""},
+                               title="Most robust SELL calls"), width="stretch")
+    with right:
+        rb = buy.nlargest(15, "BUY_conviction")[["ticker", "BUY_conviction"]].iloc[::-1]
+        st.plotly_chart(px.bar(rb, x="BUY_conviction", y="ticker", orientation="h", height=460,
+                               range_x=[0, 100], color_discrete_sequence=["#1f7a63"],
+                               labels={"BUY_conviction": "% of runs still BUY", "ticker": ""},
+                               title="Most robust BUY calls"), width="stretch")
+    near = u[(~u["SELL"]) & (u["SELL_conviction"] >= 50)].sort_values("SELL_conviction", ascending=False)
+    if not near.empty:
+        st.markdown("**Watch list:** not a SELL under your current settings, but flagged in at least half "
+                    "of the nearby runs.")
+        st.dataframe(near[["ticker", "company_name", "sector", "SELL_conviction", "red_flags"]].head(15),
+                     hide_index=True, width="stretch",
+                     column_config={"ticker": "Ticker", "company_name": "Company", "sector": "Sector",
+                                    "SELL_conviction": st.column_config.ProgressColumn(
+                                        "SELL in % of runs", min_value=0, max_value=100, format="%.0f%%"),
+                                    "red_flags": st.column_config.NumberColumn("Flags now", format="%d")})
+    st.markdown("**How to read it.** A screen built on percentile cutoffs can always produce a list; the "
+                "question is whether the list survives small, reasonable changes to the cutoffs. High-conviction "
+                "names are the ones I would act on; low-conviction names need the dossier to justify them.")
 
 with tab_map:
     st.subheader("Where every company sits: accounting risk vs. quality-and-value")
@@ -639,6 +711,8 @@ with tab_dossier:
     zone = ("n/a" if pd.isna(r["Altman_Z"]) else "distress" if r["Altman_Z"] < ALTMAN_DISTRESS
             else "grey" if r["Altman_Z"] < ALTMAN_SAFE else "safe")
     d.metric("Altman Z", show_num(r["Altman_Z"], "{:.2f}"), f"{zone} zone", delta_color="off")
+    st.caption(f"Robustness: SELL in {r['SELL_conviction']:.0f}% of {n_sell_runs} nearby settings, "
+               f"BUY in {r['BUY_conviction']:.0f}% of {n_buy_runs}.")
     a, b, c, d = st.columns(4)
     a.metric("F-Score", show_num(r["F_Score"], "{:.0f}"))
     b.metric("GPA", show_num(r["GPA"]))
@@ -694,6 +768,8 @@ with tab_case:
             st.write("_Conclusions not written yet._")
         for t, text in CONCLUSIONS["SELL"].items():
             status = "currently flagged" if t in set(sell["ticker"]) else "not flagged under current settings"
+            conv = sell_conv.get(t, 0) * 100
+            status += f" · SELL in {conv:.0f}% of robustness runs"
             st.markdown(f"**{t}** · _{status}_\n\n{text}")
     with right:
         st.markdown("#### 🟢 BUY")
@@ -701,6 +777,8 @@ with tab_case:
             st.write("_Conclusions not written yet._")
         for t, text in CONCLUSIONS["BUY"].items():
             status = "currently selected" if t in set(buy["ticker"]) else "not selected under current settings"
+            conv = buy_conv.get(t, 0) * 100
+            status += f" · BUY in {conv:.0f}% of robustness runs"
             st.markdown(f"**{t}** · _{status}_\n\n{text}")
 
 with tab_method:
@@ -726,11 +804,15 @@ subtracting each sector's mean (sectors with fewer than {MIN_SECTOR_OBS} valid f
    **FCF yield** = (CFO − |capex|) / TEV (Ch7), or **B/M** (Ch2). TEV = market cap + debt − cash. Firms with negative yields are not eligible.
 3. Add the two ranks (lower is better) and keep the top *K*.
 
+**Robustness test.** Every signal is re-tested under {n_sell_runs} nearby SELL settings and {n_buy_runs} nearby BUY
+settings; the conviction score is the share of runs in which the signal survives.
+
 **Missing data.** Nothing is filled with zero. A measure whose inputs are missing stays missing; a red flag that
 cannot be tested is neither counted nor treated as clean, and the table shows how many flags were testable.
 The only substitutions are the course's documented ones (current debt from total minus long-term debt, minority
 interest from the balance-sheet identity, preferred stock = 0 when structurally absent, working capital = CA − CL,
-total liabilities net of minority interest).
+total liabilities net of minority interest), plus one of mine for PMAN: when Taxes Payable or Current Debt is not reported
+in either year, its year-over-year change in TATA is taken as zero (a line that does not exist cannot change).
 
 **Why exclude financials by default.** Banks and insurers have no meaningful working capital, gross profit or
 operating-asset structure, and Beneish excluded them from his estimation sample.
