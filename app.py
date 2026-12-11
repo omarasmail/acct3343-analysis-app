@@ -39,8 +39,76 @@ TEXT_COLUMNS = {"ticker", "fiscal_period_end", "company_name", "sector", "indust
 # the drill-down for each company. The app shows them in the "Investment case" tab.
 # --------------------------------------------------------------------------------------
 CONCLUSIONS = {
-    "SELL": {},
-    "BUY": {},
+    "SELL": {
+        "SMCI": (
+            "Super Micro is the clearest SELL in the screen. In fiscal 2026 revenue rose 78% to $39.1B and "
+            "net income was $2.2B, but operating cash flow was -$6.8B, so STA (0.30) is the highest in the "
+            "universe. The gap is working capital: receivables almost tripled to $6.1B (DSRI 1.56) and "
+            "inventory went from $4.7B to $12.9B. PMAN is about 0.60, far above every peer. Earnings are being "
+            "booked well before cash comes in, and the company has a history of restatement concerns. "
+            "Altman Z (3.5) says it is not in distress, so this is an earnings-quality short, not a "
+            "bankruptcy call. What would prove me wrong: inventory converting to cash and positive CFO next year."
+        ),
+        "CRWV": (
+            "CoreWeave trips the PMAN and distress flags. Revenue grew 2.7x to $5.1B, but receivables grew "
+            "faster (DSRI 2.84), gross margin shrank (GMI 1.65) and SG&A grew faster than sales (SGAI 2.17), "
+            "which gives a manipulation probability of about 0.57. Altman Z is 0.28, deep in the distress "
+            "zone: working capital is negative, EBIT is roughly zero against $49B of assets, and the business "
+            "has never earned a profit (net loss of $1.2B). Its value rests on AI data-centre demand staying "
+            "strong long enough to refinance heavy debt-funded capex. Risk to the call: a long-term contract "
+            "base with large customers could make the balance sheet look worse than the business is."
+        ),
+        "FTAI": (
+            "FTAI Aviation reported $0.50B of net income in 2025 but -$0.31B of operating cash flow, the "
+            "second year in a row of negative CFO. STA (0.19) is in the top 1% of the universe and SNOA is "
+            "high (0.80), meaning profits are building up as operating assets rather than cash. Inventory "
+            "more than doubled to $1.19B and AQI is 1.78, so a growing share of assets is harder to value. "
+            "Book equity is only $0.33B on $4.4B of assets. Altman Z is fine because the share price is high "
+            "(MVE/TL about 5), so the risk is a de-rating if cash conversion does not improve, not distress."
+        ),
+        "WMG": (
+            "Warner Music is the only firm with three red flags, but I see it as the weakest SELL on the list. "
+            "Its flags come from sector-relative ranking: SNOA and PMAN are high compared with other media "
+            "companies, and Altman Z (1.71) sits just under the distress line, mainly because retained "
+            "earnings and working capital are negative. In absolute terms PMAN is low (0.009), cash flow "
+            "($0.87B) exceeds net income ($0.74B) and the F-Score is a perfect 9. I would size this small or "
+            "watch it rather than short it. It shows why the score needs a human read."
+        ),
+    },
+    "BUY": {
+        "FICO": (
+            "Fair Isaac ranks first on the combined GPA + enterprise-yield rank. Gross profit is larger "
+            "than total assets (GPA 1.05) because the FICO score is a near-monopoly that needs almost no "
+            "capital. Revenue grew 27% to $2.53B and operating cash flow ($1.07B) is above net income "
+            "($0.83B), so the earnings are backed by cash (STA -0.11). F-Score 8. Equity is negative "
+            "(-$3.9B), but that comes from buybacks, not losses, and retained earnings are strong (RE/TA 2.6). "
+            "Main risk: regulators or credit bureaus pushing back on its pricing power."
+        ),
+        "TPR": (
+            "Tapestry (Coach, Kate Spade) combines very high gross profitability (GPA 0.93) with a 7.2% "
+            "enterprise yield and an 8 F-Score. Net income recovered to $1.53B in fiscal 2026 after a "
+            "weak year, and operating cash flow of $1.98B is higher still, so earnings quality is good "
+            "(STA -0.07). Receivables are flat while sales grew 14% (DSRI 0.87), the opposite of the SELL "
+            "names. The risk is that luxury demand is cyclical and the brand-led margin is what the market "
+            "is paying for."
+        ),
+        "HCA": (
+            "HCA Healthcare is a large, steady BUY: revenue up 7.5% to $73.1B, net income $6.8B and operating "
+            "cash flow $12.6B, almost double earnings, so accruals are strongly negative (STA -0.10). It "
+            "earns an 8.2% enterprise yield, among the highest of the BUY names, with an F-Score of 7. "
+            "Negative equity reflects years of buybacks funded by debt, which is why Altman Z (2.7) is in the "
+            "grey zone; the cash flow covers that leverage comfortably today. Risk: changes to Medicaid or "
+            "insurer reimbursement."
+        ),
+        "INTU": (
+            "Intuit has the strongest cash backing in the BUY list: fiscal 2026 operating cash flow of $8.8B "
+            "against net income of $4.6B, an 11.1% free-cash-flow yield and STA of -0.12. Revenue grew 14% "
+            "and Altman Z is 4.9, so there is no balance-sheet stress. GPA (0.47) is lower than FICO or "
+            "Tapestry because the balance sheet carries acquisition goodwill, but the value side makes up "
+            "for it. PMAN could not be computed (missing accrual lines), so the zero-red-flag result is partly "
+            "untested. Risk: AI tools eroding paid tax-filing software."
+        ),
+    },
 }
 
 
@@ -181,11 +249,20 @@ def add_pman(h):
     lev_t = safe_divide(c("long_term_debt") + c("current_liabilities"), c("total_assets"), True)
     lev_p = safe_divide(p("long_term_debt") + p("current_liabilities"), p("total_assets"), True)
     h["LVGI"] = safe_divide(lev_t, lev_p)
+    # Many firms report no separate "Taxes Payable" or "Current Debt" line in either year.
+    # When a line is absent in BOTH years its year-over-year change is zero by construction
+    # (same "structural absence" logic the course applies to preferred stock). If it is
+    # reported in one year but not the other, the change stays missing.
+    def change(name):
+        now, before = c(name), p(name)
+        both_absent = now.isna() & before.isna()
+        return (now - before).where(~both_absent, 0.0)
+
     accruals = ((c("current_assets") - p("current_assets"))
                 - (c("cash_and_cash_equivalents") - p("cash_and_cash_equivalents"))
                 - ((c("current_liabilities") - p("current_liabilities"))
-                   - (c("current_debt") - p("current_debt"))
-                   - (c("taxes_payable") - p("taxes_payable")))
+                   - change("current_debt")
+                   - change("taxes_payable"))
                 - c("depreciation_and_amortization"))
     h["TATA"] = safe_divide(accruals, c("total_assets"), True)
 
